@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <groupId>com.aliyun</groupId>
+    <artifactId>alibabacloud-sdk-managed-credentials-providers-v2</artifactId>
+    <version>2.0.0</version>
+    <packaging>pom</packaging>
+    <name>Alibaba SDK Managed Credentials Providers v2 for Java</name>
+    <url>http://www.aliyun.com</url>
+    <description>Alibaba SDK Managed Credentials Providers v2 helps Java developers easily
+        access Alibaba Cloud services using managed RAM credentials stored in Secrets Manager.
+        Copyright (C) Alibaba Cloud Computing
+        All rights reserved.
+        版权所有 （C）阿里云计算有限公司
+        http://www.aliyun.com
+    </description>
+    <licenses>
+        <license>
+            <name>The Apache License, Version 2.0</name>
+            <url>http://www.apache.org/licenses/LICENSE-2.0.txt</url>
+        </license>
+    </licenses>
+    <scm>
+        <connection>scm:git:git://github.com/aliyun/alibabacloud-sdk-managed-credentials-providers-java-v2.git</connection>
+        <developerConnection>scm:git:git@github.com:aliyun/alibabacloud-sdk-managed-credentials-providers-java-v2.git</developerConnection>
+        <url>https://github.com/aliyun/alibabacloud-sdk-managed-credentials-providers-java-v2</url>
+    </scm>
+    <developers>
+        <developer>
+            <id>aliyunproducts</id>
+            <name>Aliyun SDK</name>
+            <email>aliyunsdk@aliyun.com</email>
+        </developer>
+    </developers>
+    <modules>
+        <module>alibabacloud-sdk-common-managed-credentials-provider-v2</module>
+        <module>alibabacloud-oss2-java-sdk-managed-credentials-provider-v2</module>
+    </modules>
+    <properties>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <maven.compiler.source>1.8</maven.compiler.source>
+        <maven.compiler.target>1.8</maven.compiler.target>
+    </properties>
+</project>
