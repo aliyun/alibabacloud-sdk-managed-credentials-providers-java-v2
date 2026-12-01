@@ -31,7 +31,7 @@ Application developers can override or extend the error codes that trigger AK ex
 
 ```xml
 <dependency>
-    <groupId>com.aliyun.oss</groupId>
+    <groupId>com.aliyun</groupId>
     <artifactId>alibabacloud-oss-v2</artifactId>
     <version>[0.3.0,0.6.1]</version>
 </dependency>
