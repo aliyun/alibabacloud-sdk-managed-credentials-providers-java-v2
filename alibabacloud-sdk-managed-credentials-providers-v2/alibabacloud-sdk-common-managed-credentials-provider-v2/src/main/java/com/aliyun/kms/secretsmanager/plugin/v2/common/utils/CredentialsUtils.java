@@ -29,7 +29,11 @@ public class CredentialsUtils {
                 accessKeyId = accessKeyInfo.getProperty(Constants.PROPERTY_NAME_KEY_ACCESS_KEY_ID);
                 accessKeySecret = accessKeyInfo.getProperty(Constants.PROPERTY_NAME_KEY_ACCESS_KEY_SECRET);
             } else {
-                throw new IllegalArgumentException(String.format("illegal secret data[%s]", secretData));
+                throw new IllegalArgumentException(
+                    "illegal secret data: missing required fields [" +
+                    Constants.PROPERTY_NAME_KEY_ACCESS_KEY_ID + ", " +
+                    Constants.PROPERTY_NAME_KEY_ACCESS_KEY_SECRET + "]"
+                );
             }
             long expireTimestamp = Constants.NOT_SUPPORT_TAMP_AK_TIMESTAMP;
             if (accessKeyInfo.containsKey(Constants.PROPERTY_NAME_KEY_EXPIRE_TIMESTAMP)) {

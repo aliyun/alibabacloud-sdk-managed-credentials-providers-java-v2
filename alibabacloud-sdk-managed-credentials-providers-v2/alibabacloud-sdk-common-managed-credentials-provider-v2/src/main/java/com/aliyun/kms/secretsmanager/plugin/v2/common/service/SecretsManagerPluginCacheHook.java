@@ -96,22 +96,42 @@ public class SecretsManagerPluginCacheHook implements SecretCacheHook {
         if (updaterList == null) {
             return;
         }
+        List<Exception> errors = new ArrayList<>();
         for (SecretsManagerPluginCredentialUpdater updater : updaterList) {
             if (updater.getClient() == client) {
+                try {
+                    updater.close();
+                } catch (Exception e) {
+                    errors.add(e);
+                }
                 updaterList.remove(updater);
-                updater.close();
             }
+        }
+        if (!errors.isEmpty()) {
+            IOException io = new IOException("close failed for " + errors.size() + " updater(s)");
+            errors.forEach(io::addSuppressed);
+            throw io;
         }
     }
 
     public void closeSecretsManagerPluginUpdaterAndClient(Set<Class<? extends SecretsManagerPluginCredentialUpdater>> updaterClasses) throws IOException {
+        List<Exception> errors = new ArrayList<>();
         for (List<SecretsManagerPluginCredentialUpdater> credentialUpdaters : secretsManagerPluginUpdaterMap.values()) {
             for (SecretsManagerPluginCredentialUpdater credentialUpdater : credentialUpdaters) {
                 if (updaterClasses.contains(credentialUpdater.getClass())) {
+                    try {
+                        credentialUpdater.close();
+                    } catch (Exception e) {
+                        errors.add(e);
+                    }
                     credentialUpdaters.remove(credentialUpdater);
-                    credentialUpdater.close();
                 }
             }
+        }
+        if (!errors.isEmpty()) {
+            IOException io = new IOException("close failed for " + errors.size() + " updater(s)");
+            errors.forEach(io::addSuppressed);
+            throw io;
         }
     }
 
@@ -121,11 +141,22 @@ public class SecretsManagerPluginCacheHook implements SecretCacheHook {
         // 新注册落地，避免登记表在遍历结束后又长出未被关闭的 updater。
         synchronized (secretsManagerPluginUpdaterMap) {
             if (secretsManagerPluginUpdaterMap.size() > 0) {
+                List<Exception> errors = new ArrayList<>();
                 for (List<SecretsManagerPluginCredentialUpdater> credentialUpdaters : secretsManagerPluginUpdaterMap.values()) {
                     for (SecretsManagerPluginCredentialUpdater credentialUpdater : credentialUpdaters) {
+                        try {
+                            credentialUpdater.close();
+                        } catch (Exception e) {
+                            errors.add(e);
+                        }
                         credentialUpdaters.remove(credentialUpdater);
-                        credentialUpdater.close();
                     }
+                }
+                secretsManagerPluginUpdaterMap.clear();
+                if (!errors.isEmpty()) {
+                    IOException io = new IOException("close failed for " + errors.size() + " updater(s)");
+                    errors.forEach(io::addSuppressed);
+                    throw io;
                 }
             }
         }
