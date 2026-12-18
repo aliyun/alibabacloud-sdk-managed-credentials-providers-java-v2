@@ -6,7 +6,7 @@ Read this in other languages: [English](README.md), [简体中文](README.zh-cn.
 
 ## Requirements
 
-* Java 1.8 or later (synchronous); Java 9+ for async clients (SDK transport limitation)
+* Java 8+ for sync clients, Java 9+ for async clients, and Java 17+ for the Spring Boot 3 example
 * Your secret must be a managed RAM credential in Secrets Manager
 
 ## Background
@@ -56,7 +56,56 @@ cache_client_region_id=[{"regionId":"<regionId>"}]
 
 ## Usage
 
-### Step 1: Sync client
+### Spring Boot integration (recommended)
+
+In Spring Boot 3, use `ProxyOSSV2Client.newBuilder()` with your bucket’s region ID and KMS secret name. No access key is required in your code. Your application still uses the native `OSSClient`.
+
+```java
+import com.aliyun.kms.secretsmanager.plugin.oss2.v2.ProxyOSSV2Client;
+import com.aliyun.kms.secretsmanager.plugin.v2.common.AliyunSDKSecretsManagerPluginsManager;
+import com.aliyun.sdk.service.oss2.OSSClient;
+import com.aliyun.sdk.service.oss2.models.PutObjectRequest;
+import com.aliyun.sdk.service.oss2.transport.BinaryData;
+import jakarta.annotation.PreDestroy;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.stereotype.Service;
+
+import java.io.IOException;
+
+@Configuration
+public class OssConfig {
+    @Bean(destroyMethod = "close")
+    public OSSClient ossClient() {
+        return ProxyOSSV2Client.newBuilder()
+                .region("<ossRegionId>")
+                .secretName("<secretName>")
+                .build();
+    }
+
+    @PreDestroy
+    public void shutdown() throws IOException {
+        AliyunSDKSecretsManagerPluginsManager.shutdown();
+    }
+}
+
+@Service
+class OssService {
+    @Autowired
+    private OSSClient ossClient;
+
+    public void upload(String bucket, String key) {
+        ossClient.putObject(PutObjectRequest.newBuilder()
+                .bucket(bucket)
+                .key(key)
+                .body(BinaryData.fromString("Hello OSS"))
+                .build());
+    }
+}
+```
+
+### Sync client
 
 ```java
 import com.aliyun.kms.secretsmanager.plugin.oss2.v2.ProxyOSSV2Client;
@@ -94,99 +143,11 @@ OSSClient ossClient = ProxyOSSV2Client.newBuilder()
     .build();
 ```
 
-All native options are forwarded to the SDK's own builder unchanged. `credentialsProvider(...)` throws `UnsupportedOperationException` — the plugin injects its managed provider at `build()`. `close()` closes that client's transport and deregisters its credential updater; `OSSClient` implements `AutoCloseable`, so try-with-resources is appropriate for short-lived clients. Process-wide plugin resources are released separately — see [Step 2](#step-2-long-lived-client).
+All native options are forwarded to the SDK's own builder unchanged. `credentialsProvider(...)` throws `UnsupportedOperationException` — the plugin injects its managed provider at `build()`.
 
-### Step 2: Long-lived client
+The example above uses `try-with-resources` to close a short-lived client. For long-running applications, see [Long-lived clients](#long-lived-clients) and [Resource cleanup](#resource-cleanup).
 
-Creating an `OSSClient` allocates transport resources and registers a credential updater with the Secrets Manager plugin. Use a lazily initialized singleton: create the client on the first `getClient()` call, reuse it for all subsequent requests, and release resources only when the application stops. Do not create and close a client per request — `close()` deregisters the credential updater, and rebuilding per request prevents credential caching and refresh from taking effect across requests.
-
-The lifecycle methods have different scopes:
-
-| Method | Scope | What it releases |
-|---|---|---|
-| `OSSClient.close()` | One client | Closes that client's transport and deregisters its credential updater. Other clients are unaffected. |
-| `SecretsManagerOssV2PluginManager.destroy()` | All clients created by the OSS plugin | Closes every OSS client owned by the plugin and stops the plugin's refresh executor. Does not release the process-wide Secrets Manager cache, and does not end the process. |
-| `AliyunSDKSecretsManagerPluginsManager.shutdown()` | Process-wide plugin resources | Closes the shared Secrets Manager cache and its refresh/monitor threads. Call once before the application exits; the plugin cannot be reused in the same process afterwards. |
-
-> **`shutdown()` is application-scoped, not request-scoped.** The try/finally below wraps the entire `main` lifetime, not one business call. Never call `shutdown()` after an individual OSS call or per request — it destroys the process-wide singleton that all requests share.
-
-```java
-import com.aliyun.kms.secretsmanager.plugin.oss2.v2.ProxyOSSV2Client;
-import com.aliyun.kms.secretsmanager.plugin.v2.common.AliyunSDKSecretsManagerPluginsManager;
-import com.aliyun.sdk.service.oss2.OSSClient;
-import com.aliyun.sdk.service.oss2.models.*;
-import com.aliyun.sdk.service.oss2.paginator.ListBucketsIterable;
-
-public class Application {
-    private static volatile OSSClient client;
-
-    // Lazily initialized singleton: double-checked locking keeps creation thread-safe
-    // and lets shutdown() observe whether the client was ever created.
-    public static OSSClient getClient() {
-        OSSClient current = client;
-        if (current == null) {
-            synchronized (Application.class) {
-                current = client;
-                if (current == null) {
-                    current = ProxyOSSV2Client.newBuilder()
-                            .region("<regionId>")
-                            .secretName("<secretName>")
-                            .build();
-                    client = current;
-                }
-            }
-        }
-        return current;
-    }
-
-    /** Call once when the application stops. */
-    public static void shutdown() {
-        OSSClient current = client;
-        if (current != null) {
-            try {
-                current.close();
-            } catch (Exception e) {
-                // A failure while closing a client must not block application shutdown.
-            }
-        }
-        try {
-            AliyunSDKSecretsManagerPluginsManager.shutdown();
-        } catch (Exception e) {
-            // The plugin was never initialized; there is nothing to release.
-        }
-    }
-
-    public static void main(String[] args) {
-        // The try block spans the application's whole lifetime, from startup to exit.
-        // Requests call getClient() themselves; shutdown() is never part of a request.
-        try {
-            runApplication();
-        } finally {
-            // The process is exiting: release process-wide resources once.
-            shutdown();
-        }
-    }
-
-    private static void runApplication() {
-        // A real application starts its web container or message loop here and keeps
-        // running; this single call only illustrates a business request.
-        OSSClient client = getClient();
-        ListBucketsIterable paginator = client.listBucketsPaginator(
-                ListBucketsRequest.newBuilder().build());
-        for (ListBucketsResult result : paginator) {
-            for (BucketSummary info : result.buckets()) {
-                System.out.println(info.name());
-            }
-        }
-    }
-}
-```
-
-When a container or framework manages the lifecycle, call `shutdown()` from its destroy callback (for example `@PreDestroy` in Spring), not at the end of each request. In a plain `main`, call it explicitly before returning; a JVM shutdown hook alone does not cover a normal return while plugin worker threads are still alive.
-
-> `shutdown()` releases process-wide resources shared by every managed-credentials client in the JVM. Do not call it while the application still needs to create or use clients.
-
-### Step 3: Async client
+### Async client
 
 ```java
 import com.aliyun.kms.secretsmanager.plugin.oss2.v2.ProxyOSSV2AsyncClient;
@@ -267,3 +228,66 @@ OSSClient ossClient = ProxyOSSV2Client.newBuilder()
 ```
 
 Implement `AKExpireHandler<Exception>` for full control over which exceptions trigger a credential refresh.
+
+<a id="client-reuse-and-resource-cleanup"></a>
+
+## Long-lived clients
+
+Reuse the same `OSSClient` throughout the application lifecycle instead of creating and closing a client for each request. The plugin refreshes credentials automatically after rotation, so you do not need to recreate the client. For Spring Boot applications, see [Spring Boot integration (recommended)](#spring-boot-integration-recommended).
+
+In a plain Java application, use `OssClientManager.getClient()` to obtain the shared client:
+
+```java
+import com.aliyun.kms.secretsmanager.plugin.oss2.v2.ProxyOSSV2Client;
+import com.aliyun.kms.secretsmanager.plugin.v2.common.AliyunSDKSecretsManagerPluginsManager;
+import com.aliyun.sdk.service.oss2.OSSClient;
+import com.aliyun.sdk.service.oss2.models.PutObjectRequest;
+import com.aliyun.sdk.service.oss2.transport.BinaryData;
+
+public class OssClientManager {
+
+    private static class Holder {
+        private static final OSSClient CLIENT =
+                ProxyOSSV2Client.newBuilder()
+                        .region("<ossRegionId>")
+                        .secretName("<secretName>")
+                        .build();
+    }
+
+    public static OSSClient getClient() {
+        return Holder.CLIENT;
+    }
+
+    public static void shutdown() throws Exception {
+        AliyunSDKSecretsManagerPluginsManager.shutdown();
+    }
+}
+
+class OssService {
+    private final OSSClient ossClient = OssClientManager.getClient();
+
+    public void upload(String bucket, String key) {
+        ossClient.putObject(PutObjectRequest.newBuilder()
+                .bucket(bucket)
+                .key(key)
+                .body(BinaryData.fromString("Hello OSS"))
+                .build());
+    }
+}
+```
+
+## Resource cleanup
+
+Choose the method that matches the scope of the resources you want to release. You do not need to call all three in sequence.
+
+| When to use | Method | Scope |
+|---|---|---|
+| You no longer need a particular client | `OSSClient.close()` | Closes that client and deregisters its credential updater. |
+| You no longer need the OSS V2 plugin | `SecretsManagerOssV2PluginManager.destroy()` | Closes all OSS clients held by the plugin and stops its refresh executor. The process-wide credential cache remains available. |
+| The application is exiting | `AliyunSDKSecretsManagerPluginsManager.shutdown()` | Closes all remaining registered managed clients, releases the process-wide credential cache, and stops its background threads. |
+
+For the long-lived singleton above, make the following call once during application shutdown, after all requests have completed:
+
+```java
+OssClientManager.shutdown();
+```

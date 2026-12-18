@@ -6,7 +6,7 @@
 
 ## 要求
 
-* Java 1.8 及以上（同步）；异步客户端需 Java 9+（SDK 传输层限制）
+* 同步客户端需 Java 8+，异步客户端需 Java 9+，Spring Boot 3 示例需 Java 17+
 * 凭据必须是 Secrets Manager 中的托管 RAM 凭据
 
 ## 背景
@@ -56,7 +56,56 @@ cache_client_region_id=[{"regionId":"<regionId>"}]
 
 ## 用法
 
-### 步骤 1：同步客户端
+### Spring Boot 接入（推荐）
+
+在 Spring Boot 3 中，用 `ProxyOSSV2Client.newBuilder()` 指定 Bucket 所在地域 ID 和 KMS 托管凭据名称，无需填写 AccessKey。业务代码仍使用原生 `OSSClient`。
+
+```java
+import com.aliyun.kms.secretsmanager.plugin.oss2.v2.ProxyOSSV2Client;
+import com.aliyun.kms.secretsmanager.plugin.v2.common.AliyunSDKSecretsManagerPluginsManager;
+import com.aliyun.sdk.service.oss2.OSSClient;
+import com.aliyun.sdk.service.oss2.models.PutObjectRequest;
+import com.aliyun.sdk.service.oss2.transport.BinaryData;
+import jakarta.annotation.PreDestroy;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.stereotype.Service;
+
+import java.io.IOException;
+
+@Configuration
+public class OssConfig {
+    @Bean(destroyMethod = "close")
+    public OSSClient ossClient() {
+        return ProxyOSSV2Client.newBuilder()
+                .region("<ossRegionId>")
+                .secretName("<secretName>")
+                .build();
+    }
+
+    @PreDestroy
+    public void shutdown() throws IOException {
+        AliyunSDKSecretsManagerPluginsManager.shutdown();
+    }
+}
+
+@Service
+class OssService {
+    @Autowired
+    private OSSClient ossClient;
+
+    public void upload(String bucket, String key) {
+        ossClient.putObject(PutObjectRequest.newBuilder()
+                .bucket(bucket)
+                .key(key)
+                .body(BinaryData.fromString("Hello OSS"))
+                .build());
+    }
+}
+```
+
+### 同步客户端
 
 ```java
 import com.aliyun.kms.secretsmanager.plugin.oss2.v2.ProxyOSSV2Client;
@@ -94,98 +143,11 @@ OSSClient ossClient = ProxyOSSV2Client.newBuilder()
     .build();
 ```
 
-所有原生参数原样转发给 SDK 自身的 builder。`credentialsProvider(...)` 会抛出 `UnsupportedOperationException`——插件在 `build()` 时注入托管凭据 provider。`close()` 关闭该客户端的传输层并注销其凭据更新器；`OSSClient` 实现了 `AutoCloseable`，短生命周期客户端用 try-with-resources 即可。进程级插件资源另行释放，见[步骤 2](#步骤-2长期持有客户端)。
+所有原生参数原样转发给 SDK 自身的 builder。`credentialsProvider(...)` 会抛出 `UnsupportedOperationException`——插件在 `build()` 时注入托管凭据 provider。
 
-### 步骤 2：长期持有客户端
+以上示例使用 `try-with-resources` 关闭短期使用的客户端。常驻应用建议[长期持有客户端](#长期持有客户端)，关闭方式见[资源释放](#资源释放)。
 
-`OSSClient` 的创建包含传输层资源分配与凭据更新器注册。建议使用懒加载单例：首次调用 `getClient()` 时创建，之后所有请求复用同一实例，仅在应用停止时释放资源。不要每次请求新建再关闭——`close()` 会注销凭据更新器，频繁重建也会使凭据缓存与刷新调度无法跨请求生效。
-
-三个关闭方法的作用域不同：
-
-| 方法 | 作用域 | 释放内容 |
-|---|---|---|
-| `OSSClient.close()` | 单个客户端 | 关闭该客户端的传输层并注销其凭据更新器，不影响其他客户端。 |
-| `SecretsManagerOssV2PluginManager.destroy()` | 本插件创建的全部客户端 | 关闭插件持有的所有 OSS 客户端，并停止插件的刷新执行器。不释放进程级 Secrets Manager 缓存，也不结束进程。 |
-| `AliyunSDKSecretsManagerPluginsManager.shutdown()` | 进程级插件资源 | 关闭共享的 Secrets Manager 缓存及其刷新/监控线程。应在应用退出前调用一次；调用后同一进程内无法再使用插件。 |
-
-> **`shutdown()` 是应用级操作，不属于单次请求。** 下面的 try/finally 包住的是 `main` 的整个运行期，不是一次业务调用。不要在单次 OSS 调用或每个请求处理完后调用 `shutdown()`——它会销毁所有请求共享的进程级单例。
-
-```java
-import com.aliyun.kms.secretsmanager.plugin.oss2.v2.ProxyOSSV2Client;
-import com.aliyun.kms.secretsmanager.plugin.v2.common.AliyunSDKSecretsManagerPluginsManager;
-import com.aliyun.sdk.service.oss2.OSSClient;
-import com.aliyun.sdk.service.oss2.models.*;
-import com.aliyun.sdk.service.oss2.paginator.ListBucketsIterable;
-
-public class Application {
-    private static volatile OSSClient client;
-
-    // 懒加载单例：双重检查锁定保证创建线程安全，同时让 shutdown() 能判断客户端是否创建过
-    public static OSSClient getClient() {
-        OSSClient current = client;
-        if (current == null) {
-            synchronized (Application.class) {
-                current = client;
-                if (current == null) {
-                    current = ProxyOSSV2Client.newBuilder()
-                            .region("<regionId>")
-                            .secretName("<secretName>")
-                            .build();
-                    client = current;
-                }
-            }
-        }
-        return current;
-    }
-
-    /** 在应用停止时调用一次。 */
-    public static void shutdown() {
-        OSSClient current = client;
-        if (current != null) {
-            try {
-                current.close();
-            } catch (Exception e) {
-                // 关闭单个客户端的异常不阻断应用退出
-            }
-        }
-        try {
-            AliyunSDKSecretsManagerPluginsManager.shutdown();
-        } catch (Exception e) {
-            // 插件从未初始化，无需释放
-        }
-    }
-
-    public static void main(String[] args) {
-        // try 块覆盖应用从启动到退出的整个生命周期。
-        // 业务请求自行调用 getClient()，shutdown() 不属于任何请求。
-        try {
-            runApplication();
-        } finally {
-            // 进程即将退出：释放进程级资源一次。
-            shutdown();
-        }
-    }
-
-    private static void runApplication() {
-        // 真实应用在这里启动 Web 容器或消息循环并持续运行；
-        // 下面仅示意一次业务请求。
-        OSSClient client = getClient();
-        ListBucketsIterable paginator = client.listBucketsPaginator(
-                ListBucketsRequest.newBuilder().build());
-        for (ListBucketsResult result : paginator) {
-            for (BucketSummary info : result.buckets()) {
-                System.out.println(info.name());
-            }
-        }
-    }
-}
-```
-
-由容器或框架托管生命周期时，把 `shutdown()` 放在应用销毁回调中（例如 Spring 的 `@PreDestroy`），而不是在每个请求结束时调用。普通 `main` 应在返回前显式调用；插件工作线程仍存活时，仅依赖 JVM shutdown hook 无法覆盖正常返回的路径。
-
-> `shutdown()` 释放的是 JVM 内所有托管凭据客户端共享的进程级资源。应用仍需创建或使用客户端时不要调用。
-
-### 步骤 3：异步客户端
+### 异步客户端
 
 ```java
 import com.aliyun.kms.secretsmanager.plugin.oss2.v2.ProxyOSSV2AsyncClient;
@@ -267,3 +229,66 @@ OSSClient ossClient = ProxyOSSV2Client.newBuilder()
 ```
 
 实现 `AKExpireHandler<Exception>` 接口可完全控制哪些异常触发凭据刷新。
+
+<a id="客户端复用与资源释放"></a>
+
+## 长期持有客户端
+
+建议在应用生命周期内复用同一个 `OSSClient`，不要为每个请求创建和关闭客户端。凭据轮转后，插件会自动更新凭据，无需重建客户端。Spring Boot 应用参见 [Spring Boot 接入（推荐）](#spring-boot-接入推荐)。
+
+普通 Java 应用可通过 `OssClientManager.getClient()` 获取共享客户端：
+
+```java
+import com.aliyun.kms.secretsmanager.plugin.oss2.v2.ProxyOSSV2Client;
+import com.aliyun.kms.secretsmanager.plugin.v2.common.AliyunSDKSecretsManagerPluginsManager;
+import com.aliyun.sdk.service.oss2.OSSClient;
+import com.aliyun.sdk.service.oss2.models.PutObjectRequest;
+import com.aliyun.sdk.service.oss2.transport.BinaryData;
+
+public class OssClientManager {
+
+    private static class Holder {
+        private static final OSSClient CLIENT =
+                ProxyOSSV2Client.newBuilder()
+                        .region("<ossRegionId>")
+                        .secretName("<secretName>")
+                        .build();
+    }
+
+    public static OSSClient getClient() {
+        return Holder.CLIENT;
+    }
+
+    public static void shutdown() throws Exception {
+        AliyunSDKSecretsManagerPluginsManager.shutdown();
+    }
+}
+
+class OssService {
+    private final OSSClient ossClient = OssClientManager.getClient();
+
+    public void upload(String bucket, String key) {
+        ossClient.putObject(PutObjectRequest.newBuilder()
+                .bucket(bucket)
+                .key(key)
+                .body(BinaryData.fromString("Hello OSS"))
+                .build());
+    }
+}
+```
+
+## 资源释放
+
+根据需要释放的资源范围选择关闭方法，无需依次调用：
+
+| 使用场景 | 方法 | 释放范围 |
+|---|---|---|
+| 不再使用某个客户端 | `OSSClient.close()` | 关闭该客户端并注销其凭据更新器。 |
+| 停用 OSS V2 插件 | `SecretsManagerOssV2PluginManager.destroy()` | 关闭插件持有的所有 OSS 客户端并停止插件的刷新执行器，保留进程共享的凭据缓存。 |
+| 应用退出 | `AliyunSDKSecretsManagerPluginsManager.shutdown()` | 关闭仍注册的托管客户端，释放进程共享的凭据缓存及相关后台线程。 |
+
+在上述单例示例中，应用退出时，等待所有请求完成后调用一次以下方法即可：
+
+```java
+OssClientManager.shutdown();
+```
